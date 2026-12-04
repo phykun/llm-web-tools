@@ -108,12 +108,26 @@
   }
 
 
-  // ---------------------------------------------------------------- Claude（claude.ai，2026-11-25 实测）
-  // 对话列表组件的 props.rows 中有：messageUuids（已加载消息，按顺序）、messageChainData（每行数据，
-  // lastMessage.sender 为 human / assistant，content[].text 为文字）、hasEarlier（是否还有更早的消息）。
-  function claudeListFiber() {
+  // ---------------------------------------------------------------- Claude（claude.ai）
+  // 2026-12 新版：对话列表的上层组件 props.chat 是对话对象——chat.path() 为当前分支的有序消息数组，
+  // chat.all 为 uuid → 消息的 Map，chat.uuid 为对话 id；用户消息的 DOM data-turn-key 等于消息 uuid。
+  // 旧版（2026-11-25）：props.rows 中有 messageUuids / messageChainData / hasEarlier，保留作兼容。
+  function visibleTranscript() {
     const lists = Array.from(document.querySelectorAll('[data-testid="transcript-list"]'));
-    const list = lists.find((l) => l.getBoundingClientRect().width > 0) || lists[0];
+    return lists.find((l) => l.getBoundingClientRect().width > 0) || lists[0] || null;
+  }
+  function claudeChat() {
+    const list = visibleTranscript();
+    if (!list) return null;
+    let f = fiberOf(list);
+    for (let d = 0; f && d < 40; d++, f = f.return) {
+      const c = f.memoizedProps && f.memoizedProps.chat;
+      if (c && c.all instanceof Map && typeof c.path === 'function') return c;
+    }
+    return null;
+  }
+  function claudeListFiber() {
+    const list = visibleTranscript();
     if (!list) return null;
     let f = fiberOf(list);
     for (let d = 0; f && d < 30; d++, f = f.return) {
@@ -136,8 +150,25 @@
   }
 
   function collectClaude() {
+    const chat = claudeChat();
+    if (chat) {
+      const path = chat.path() || [];
+      const rows = [];
+      path.forEach((m, i) => {
+        if (!m || m.sender !== 'human' || typeof m.uuid !== 'string') return;
+        rows.push({ id: m.uuid, index: i, text: claudeText(m), top: null });
+      });
+      const first = path[0];
+      const parent = first && first.parent_message_uuid;
+      // 第一条消息的父消息还没加载 → 上方还有更早的历史
+      const hasOlder = !!(parent && !chat.all.has(parent) && !/^0{8}-0{4}/.test(parent));
+      return {
+        ok: true, site: 'claude', conv: typeof chat.uuid === 'string' ? chat.uuid : null,
+        totalRows: path.length, hasOlder, hasGeometry: false, rows,
+      };
+    }
     const lf = claudeListFiber();
-    if (!lf) return { ok: false, reason: document.querySelector('[data-testid="transcript-list"]') ? '未找到对话列表数据' : '页面中没有对话列表' };
+    if (!lf) return { ok: false, reason: visibleTranscript() ? '未找到对话列表数据' : '页面中没有对话列表' };
     const props = lf.memoizedProps;
     const r = props.rows;
     const rows = [];

@@ -496,8 +496,21 @@
   function contentColumnRight() {
     const root = getRoot();
     let col = null;
-    if (IS_CLAUDE) col = root.querySelector('[data-testid="transcript-list"]');
-    else col = root.querySelector('[data-thread-user-message-navigation-content]');
+    if (IS_CLAUDE) {
+      // 新版 Claude（2026-12）的 transcript-list 占满整个聊天区，正文栏宽度要看消息行本身
+      const list = root.querySelector('[data-testid="transcript-list"]');
+      const lw = list ? list.getBoundingClientRect().width : 0;
+      let max = null;
+      for (const row of (list || root).querySelectorAll('[data-turn-key]')) {
+        const r = row.getBoundingClientRect();
+        if (r.width > 0 && (!lw || r.width < lw * 0.9)) max = Math.max(max == null ? -Infinity : max, r.right);
+      }
+      if (max != null) return max;
+      if (list) {
+        const r = list.getBoundingClientRect();
+        if (r.width > 0 && r.width < 1000) col = list;
+      }
+    } else col = root.querySelector('[data-thread-user-message-navigation-content]');
     if (col) {
       const r = col.getBoundingClientRect();
       // 扣除内边距，得到文字实际的右边缘（ChatGPT 的正文栏有 20px 右内边距，2026-11-25 实测）
@@ -755,7 +768,7 @@
     for (let attempt = 0; attempt < 3; attempt++) {
       scanNow(); // 同步最新的行号
       const r = bridgeCmd({ op: 'scrollToIndex', index: item.index, id: item.id.slice(2) });
-      if (!r.ok) { recordError('claudeJump', new Error(r.reason || '跳转失败')); return null; }
+      if (!r.ok) return null; // 新版 Claude 已没有页面自带的跳转函数，改用估算定位
       await sleep(attempt ? 600 : 400);
       refreshEls();
       const el = resolveEl(item);
@@ -776,7 +789,14 @@
       // Claude：调用页面自带的"滚动到第 N 行"，再确认位置
       state.busy = true;
       try { el = await claudeJump(item); } catch (e) { recordError('claudeJump', e); } finally { state.busy = false; }
-      if (!el) el = await searchFor(item);
+      if (!el) {
+        // 新版 Claude（2026-12）：按消息序号估算位置滚过去，渲染出来后再循环校正到阅读位置
+        el = resolveEl(item) || await searchFor(item);
+        if (el) {
+          state.busy = true;
+          try { el = (await settleTo(item)) || resolveEl(item); } catch (e) { recordError('settleTo', e); } finally { state.busy = false; }
+        }
+      }
     } else if (typeof item.top === 'number') {
       // 新版虚拟列表：用页面自己的位置数据定位，并循环校正
       state.busy = true;
@@ -815,18 +835,22 @@
         refreshEls();
         const el = resolveEl(item);
         if (el) return el;
-        const idx = state.items.indexOf(item);
-        const n = state.items.length;
-        if (idx < 0) return null;
+        const pos0 = state.items.indexOf(item);
+        if (pos0 < 0) return null;
+        // 有消息序号（Claude）时按序号插值，助手长回复也算在内，估算更准
+        const useIdx = state.items.every((it) => Number.isInteger(it.index));
+        const posOf = (it, i) => (useIdx ? it.index : i);
+        const idx = posOf(item, pos0);
+        const n = useIdx ? Math.max(1, (state.loadedRows || 0), ...state.items.map((it) => it.index + 1)) : state.items.length;
         const cTop = containerRect(c).top;
         const conn = [];
         state.items.forEach((it, i) => {
-          if (it.el && it.el.isConnected) conn.push({ i, top: sc.scrollTop + it.el.getBoundingClientRect().top - cTop });
+          if (it.el && it.el.isConnected) conn.push({ i: posOf(it, i), top: sc.scrollTop + it.el.getBoundingClientRect().top - cTop });
         });
         let avgH = sc.scrollHeight / Math.max(1, n);
         if (conn.length >= 2) {
           const a = conn[0], b = conn[conn.length - 1];
-          if (b.i > a.i) avgH = Math.max(80, (b.top - a.top) / (b.i - a.i));
+          if (b.i > a.i) avgH = Math.max(useIdx ? 40 : 80, (b.top - a.top) / (b.i - a.i));
         }
         let target;
         if (!conn.length) target = idx * avgH;
@@ -847,6 +871,17 @@
         }
         await sleep(160);
         scanNow();
+        if (IS_CLAUDE) {
+          // Claude 的虚拟列表滚动后要 0.3～1 秒才渲染出附近的消息，等渲染结果变化后再估算下一步
+          const before = conn.map((x) => x.i).join('|');
+          for (let w = 0; w < 12; w++) {
+            refreshEls();
+            if (resolveEl(item)) break;
+            const now = state.items.map((it, i) => (it.el && it.el.isConnected ? posOf(it, i) : null)).filter((x) => x != null).join('|');
+            if (now !== before) break;
+            await sleep(100);
+          }
+        }
       }
       // 兜底：逐屏滚动
       const conn0 = state.items.findIndex((it) => it.el && it.el.isConnected);
