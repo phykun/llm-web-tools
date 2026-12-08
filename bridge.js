@@ -1,7 +1,7 @@
 /*
  * 问题导航栏 - 页面桥接脚本（运行在页面主环境 MAIN world），支持 ChatGPT 与 Claude
  *
- * 新版 ChatGPT（2026-11 实测）：
+ * 新版 ChatGPT（2026-11 实测，2026-12-08 更新：回合编号改用 row.turnKey）：
  *   1. 对话列表是虚拟列表，只渲染视口附近的几个回合；
  *   2. 打开对话时只加载最近一批回合，滚动到顶部时页面自己再加载更早的回合。
  *
@@ -83,12 +83,31 @@
 
     const rows = [];
     rowsAll.forEach((r, i) => {
-      if (!r || typeof r.id !== 'string') return;
+      const keys = rowKeysChatGPT(r);
+      if (!keys.length) return;
       const text = userTextOfRow(r);
       if (text == null) return;
-      rows.push({ id: r.id, text, top: tops && typeof tops[i] === 'number' ? tops[i] : null });
+      rows.push({ id: keys[0], alt: keys.slice(1), text, top: tops && typeof tops[i] === 'number' ? tops[i] : null });
     });
     return { ok: true, conv, totalRows: rowsAll.length, hasOlder, hasGeometry: !!tops, rows };
+  }
+
+  // 行在页面上的标识（DOM 中 data-content-search-turn-key 的值）。
+  // 2026-12 起 row.id 变成了另一个派生 id，与 DOM 不再一致，对应 DOM 的是 row.turnKey（= 用户消息 id）。
+  // 第一个为主 id，其余作为备选，内容脚本会逐个尝试匹配 DOM。
+  function rowKeysChatGPT(r) {
+    if (!r || typeof r !== 'object') return [];
+    const out = [];
+    const add = (v) => { if (typeof v === 'string' && v && !out.includes(v)) out.push(v); };
+    add(r.turnKey);
+    const t = r.turn;
+    if (t && Array.isArray(t.items)) {
+      const u = t.items.find((it) => it && it.type === 'user-message');
+      if (u) { add(u.messageId); add(u.serverMessageId); }
+    }
+    if (t && Array.isArray(t.messageIds)) add(t.messageIds[0]);
+    add(r.id);
+    return out;
   }
 
   function userTextOfRow(row) {

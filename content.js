@@ -632,7 +632,12 @@
   function resolveEl(item) {
     if (item.el && item.el.isConnected) return item.el;
     if (item.id.startsWith('k:')) {
-      const t = getRoot().querySelector(`[${SITE.turnAttr}="${CSS.escape(item.id.slice(2))}"]`);
+      const root = getRoot();
+      let t = null;
+      for (const k of keysOf(item)) {
+        t = root.querySelector(`[${SITE.turnAttr}="${CSS.escape(k)}"]`);
+        if (t) break;
+      }
       item.el = t ? userUnitOfTurn(t) : null;
       return item.el;
     }
@@ -719,7 +724,7 @@
     const evs = ['wheel', 'touchstart', 'keydown'];
     evs.forEach((t) => window.addEventListener(t, stop, { capture: true, passive: true }));
     try {
-      let stable = 0, lastH = -1;
+      let stable = 0, aligned = 0, lastH = -1;
       for (let iter = 0; iter < 20 && !userInterrupted; iter++) {
         refreshEls();
         const el = resolveEl(item);
@@ -727,6 +732,10 @@
         if (el) {
           const off = el.getBoundingClientRect().top - containerRect(c).top - headerOffset();
           const ok = Math.abs(off) < 8 || (off > 0 && sc.scrollTop >= maxTop - 2) || (off < 0 && sc.scrollTop <= 0);
+          // 目标连续两次对齐且页面高度不变即完成；含大量公式的长回答会持续重新测量高度，
+          // 此时只要目标连续 4 次都已对齐（约 0.8 秒），也视为完成，避免拖到 4 秒。
+          aligned = ok ? aligned + 1 : 0;
+          if (aligned >= 4) return el;
           if (ok && sc.scrollHeight === lastH) { if (++stable >= 2) return el; } else stable = 0;
           if (!ok) setScroll(sc, sc.scrollTop + off);
         } else if (typeof item.top === 'number') {
@@ -736,7 +745,11 @@
           state.items.forEach((it, i) => {
             if (typeof it.top === 'number' && it.el && it.el.isConnected && Math.abs(i - idx) < best) { best = Math.abs(i - idx); anchor = it; }
           });
-          if (!anchor) return null;
+          if (!anchor) {
+            // 页面上渲染着回合、却一个都对应不上：多半是 ChatGPT 又改了行 id 与 DOM 的对应关系
+            if (getRoot().querySelector(`[${SITE.turnAttr}]`)) recordError('settleTo', new Error('已渲染的回合与列表数据的 id 对不上'));
+            return null;
+          }
           const wrap = anchor.el.closest('[data-virtualized-turn]') || anchor.el;
           const anchorAbs = sc.scrollTop + wrap.getBoundingClientRect().top - containerRect(c).top;
           setScroll(sc, anchorAbs + (item.top - anchor.top) - headerOffset());
@@ -975,16 +988,24 @@
     try { return JSON.parse(bridgeReply); } catch { return { ok: false, reason: '桥接数据无法解析' }; }
   }
 
+  // 列表项可用于匹配 DOM 的全部标识（主 id + 桥接脚本给出的备选 id）
+  function keysOf(it) {
+    const out = [it.id.slice(2)];
+    if (Array.isArray(it.alt)) for (const a of it.alt) if (typeof a === 'string' && a && !out.includes(a)) out.push(a);
+    return out;
+  }
+
   // 把页面上已渲染的回合元素对应到列表项
   function refreshEls() {
     if (!state.items.some((it) => it.id.startsWith('k:'))) return;
     const map = new Map();
     for (const t of getRoot().querySelectorAll(`[${SITE.turnAttr}]`)) {
-      const k = 'k:' + t.getAttribute(SITE.turnAttr);
+      const k = t.getAttribute(SITE.turnAttr);
       if (!map.has(k)) map.set(k, t);
     }
     for (const it of state.items) {
-      const t = map.get(it.id);
+      let t = null;
+      if (it.id.startsWith('k:')) for (const k of keysOf(it)) { t = map.get(k); if (t) break; }
       if (!t) { if (it.el && !it.el.isConnected) it.el = null; continue; }
       if (!(it.el && it.el.isConnected && t.contains(it.el))) it.el = userUnitOfTurn(t);
     }
@@ -1004,8 +1025,9 @@
     const next = r.rows.map((row) => {
       const id = 'k:' + row.id;
       const old = state.byId.get(id);
-      if (old) { old.text = row.text; old.top = row.top; old.index = row.index; return old; }
-      return { id, text: row.text, el: null, turn: null, top: row.top, index: row.index };
+      const alt = Array.isArray(row.alt) ? row.alt : null;
+      if (old) { old.text = row.text; old.top = row.top; old.index = row.index; old.alt = alt; return old; }
+      return { id, alt, text: row.text, el: null, turn: null, top: row.top, index: row.index };
     });
     // 记录已加载的回合数，用于判断"加载更早"是否还有新内容
     state.loadedRows = r.totalRows || next.length;
